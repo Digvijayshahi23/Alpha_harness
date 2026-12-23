@@ -119,6 +119,14 @@ PROVIDERS: dict[str, Provider] = {
         limits_url="https://huggingface.co/docs/inference-providers/pricing",
         key_hint="hf_…",
     ),
+    "nararouter": Provider(
+        id="nararouter",
+        label="NaraRouter",
+        base_url="https://router.bynara.id/v1",
+        onboarding_url="https://router.bynara.id/",
+        limits_url="https://router.bynara.id/",
+        key_hint="sk-nry-…",
+    ),
     "ollama": Provider(
         id="ollama",
         label="Ollama · on this computer",
@@ -208,3 +216,23 @@ def catalogue() -> LLMProviders:
         default=DEFAULT_PROVIDER,
         paid_note=PAID_NOTE,
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    listed = catalogue()
+    ids = [p.id for p in listed.providers]
+    checks = {
+        "nararouter is free and registered": (
+            get("nararouter").base_url == "https://router.bynara.id/v1"
+            and "nararouter" in ids
+            and ids.index("nararouter") < ids.index("openai")
+        ),
+        "unknown provider returns retired stub, not default": (
+            get("missing").retired != "" and get("missing").id == "missing"
+        ),
+    }
+    if failed := [name for name, ok in checks.items() if not ok]:
+        raise SystemExit(f"providers self-check failed: {'; '.join(failed)}")
+    sys.stdout.write(f"{len(checks)} cases as expected\n")

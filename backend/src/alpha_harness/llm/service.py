@@ -111,12 +111,23 @@ def _plain_reason(exc: Exception) -> str | None:
         )
     if status == 404 or ("not found" in text and "model" in text):
         return "That model is not available to this key. Pick a different one."
+    if status == 400 and "model" in text:
+        return (
+            "That model ID was rejected by the provider. "
+            "Pick one from the list or check the exact ID."
+        )
     if status == 503:
         return (
             "That model is overloaded right now, which usually passes within a minute. "
             "Try again, or pick another model."
         )
     return None
+
+
+def _is_model_error(exc: Exception) -> bool:
+    """Whether the failure is a bad or unavailable model ID rather than a broken key."""
+    text = str(exc).lower()
+    return _status(exc) == 404 or (_status(exc) == 400 and "model" in text)
 
 
 def _rejects_temperature(exc: Exception) -> bool:
@@ -346,12 +357,13 @@ class LLMService:
                         tried.discard(key_id)
                         continue
                     limited, daily = _is_rate_limit(exc)
-                    await self.keys.mark(
-                        key_id,
-                        error=_rate_limit_reason(exc, model.id, daily=daily)
-                        if limited
-                        else str(exc)[:300],
-                    )
+                    if limited or not _is_model_error(exc):
+                        await self.keys.mark(
+                            key_id,
+                            error=_rate_limit_reason(exc, model.id, daily=daily)
+                            if limited
+                            else str(exc)[:300],
+                        )
                     if limited:
                         await self.ledger.penalise(key_id, model, daily=daily)
                         log.warning("llm.rate_limited", key_id=key_id, model=model.id, daily=daily)
@@ -410,16 +422,25 @@ class LLMService:
     async def offered(self, provider: str) -> dict[str, Any]:
         """The model ids a provider's keys can reach, to pick from when setting one up.
 
-        Asked of the first enabled key, live: the list is only a convenience, so a failure
-        says why and leaves the user to type the id instead.
+        Healthy keys are tried first (newest first so a freshly added key works even when an
+        older one is stale), falling back across every enabled key for that provider.
         """
-        rows = [r for r in await self.keys.list_keys() if r.enabled and r.provider == provider]
+        rows = sorted(
+            (r for r in await self.keys.list_keys() if r.enabled and r.provider == provider),
+            key=lambda r: (getattr(r, "last_error", None) is not None, -r.id),
+        )
         if not rows:
             return {"models": [], "error": "Add a Key for this provider first."}
-        try:
-            return {"models": await self._listed(provider, rows[0].id), "error": None}
-        except Exception as exc:  # noqa: BLE001
-            return {"models": [], "error": str(exc)[:300]}
+        last_error = ""
+        for row in rows:
+            try:
+                models = await self._listed(provider, row.id)
+                await self.keys.mark(row.id)
+                return {"models": models, "error": None}
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)[:300]
+                await self.keys.mark(row.id, error=last_error)
+        return {"models": [], "error": last_error}
 
 
 if __name__ == "__main__":
@@ -573,6 +594,59 @@ if __name__ == "__main__":
             found["any other 400 fails as before"] = False
         except LLMError:
             found["any other 400 fails as before"] = len(sent) == 1 and not llm._looser
+
+        marked: list[tuple[int, str | None]] = []
+
+        async def record_mark(key_id: int, *, error: str | None = None) -> None:
+            marked.append((key_id, error))
+
+        llm_bad, _ = service("google", lambda _body: refusal("unexpected model name format"))
+        llm_bad.keys = SimpleNamespace(
+            choose=llm_bad.keys.choose, secret=llm_bad.keys.secret, mark=record_mark
+        )
+        try:
+            await ask(llm_bad, ALPHAS)
+            found["a bad model ID does not blame the key"] = False
+        except LLMError:
+            found["a bad model ID does not blame the key"] = marked == []
+
+        listed_rows = [
+            SimpleNamespace(id=1, enabled=True, provider="google", last_error=None),
+            SimpleNamespace(id=2, enabled=True, provider="google", last_error=None),
+        ]
+        listed_calls: list[int] = []
+        listed_marks: list[tuple[int, str | None]] = []
+
+        async def fake_list_keys() -> list[Any]:
+            return listed_rows
+
+        async def fake_listed(_provider: str, key_id: int) -> list[str]:
+            listed_calls.append(key_id)
+            if key_id == 1:
+                raise ProviderError(401, "API key not valid")
+            return ["gemini-2.5-flash"]
+
+        async def fake_mark(key_id: int, *, error: str | None = None) -> None:
+            listed_marks.append((key_id, error))
+
+        llm_offer: Any = LLMService.__new__(LLMService)
+        llm_offer.keys = SimpleNamespace(list_keys=fake_list_keys, mark=fake_mark)
+        llm_offer._listed = fake_listed
+        res = await llm_offer.offered("google")
+        found["offered falls back past a dead key to a working key"] = (
+            res == {"models": ["gemini-2.5-flash"], "error": None}
+            and listed_calls == [2]
+            and listed_marks == [(2, None)]
+        )
+        listed_rows[1].last_error = "stale"
+        listed_calls.clear()
+        listed_marks.clear()
+        res_fallback = await llm_offer.offered("google")
+        found["offered falls back when the preferred key fails"] = (
+            res_fallback == {"models": ["gemini-2.5-flash"], "error": None}
+            and listed_calls == [1, 2]
+            and listed_marks == [(1, "401 API key not valid"), (2, None)]
+        )
 
         for each in opened:
             await each.aclose()

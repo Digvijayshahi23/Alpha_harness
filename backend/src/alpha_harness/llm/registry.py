@@ -140,6 +140,10 @@ class ModelRegistry:
             raise LLMError(f"{gone.label} cannot take a model. {gone.retired}")
         if not model_id:
             raise LLMError("Name the model: pick one from the list or type its ID.")
+        if any(ch.isspace() for ch in model_id):
+            raise LLMError(
+                "A model ID cannot contain spaces. Pick one from the list or type the exact ID."
+            )
         if rpm < 1 or rpd < 1:
             raise LLMError("Both limits have to be at least one request.")
         if max_prompt_tokens is not None and max_prompt_tokens < 1:
@@ -181,3 +185,41 @@ class ModelRegistry:
             await session.commit()
         del self._models[ref]
         log.info("llm.model.removed", model=ref)
+
+
+if __name__ == "__main__":
+    import asyncio
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from ..db.sqlite import Database
+
+    async def verify() -> dict[str, bool]:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "harness.db")
+            await db.create_all()
+            reg = ModelRegistry(db)
+            await reg.load()
+            try:
+                await reg.set("google", "Gemini API Key", 10, 20, "UTC")
+                refused_spaces = False
+            except LLMError:
+                refused_spaces = True
+
+            saved = await reg.set("google", "gemini-3.5-flash-lite", 10, 20, "UTC")
+            reloaded = ModelRegistry(db)
+            await reloaded.load()
+            loaded_back = reloaded.get(saved.ref)
+            await reloaded.remove("google", "gemini-3.5-flash-lite")
+            removed = reloaded.get(saved.ref) is None
+            await db.dispose()
+        return {
+            "whitespace model ID refused": refused_spaces,
+            "valid model saved and reloaded": loaded_back == saved and removed,
+        }
+
+    checks = asyncio.run(verify())
+    if failed := [name for name, ok in checks.items() if not ok]:
+        raise SystemExit(f"registry self-check failed: {'; '.join(failed)}")
+    sys.stdout.write(f"{len(checks)} cases as expected\n")
